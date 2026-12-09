@@ -5,6 +5,8 @@ load exercises the fallback path using the same judgment format as a local copy.
 """
 
 import io
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -37,6 +39,30 @@ def judgment(locale, query_id, query, product_id, label="Exact", title=None):
 
 class DataProcessorTest(unittest.TestCase):
     """Check that query slates are divided and serialized as configured."""
+
+    def test_colab_import_with_src_as_working_directory(self):
+        """Check that the older Colab import can still read the default config.
+
+        A fresh Python process with ``src`` as its working directory reproduces
+        the notebook's top-level ``data`` import and its config lookup.
+        """
+
+        source_dir = Path(__file__).resolve().parents[1] / "src"
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                "-c",
+                "from data.data_processor import load_config; "
+                "print(load_config()['input']['dataset_id'])",
+            ],
+            cwd=source_dir,
+            capture_output=True,
+            text=True,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), load_config()["input"]["dataset_id"])
 
     def test_default_market_quotas_and_official_test(self):
         """Verify default quotas, test exclusions and stable split membership.
