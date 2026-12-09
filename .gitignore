@@ -1,2 +1,4 @@
 scratchpad_notes.md
 /.venv/
+/notebooks/
+*.ipynb
