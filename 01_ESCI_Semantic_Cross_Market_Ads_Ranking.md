@@ -4,6 +4,8 @@
 **Application:** Cold-start sponsored product marketplaces  
 **Document type:** Step-by-step technical study notes and applied science experiment design
 
+**IMPORTANT NOTE**: For V1 of this project, we will only focus on the relevance generation based distillation and not Permutation generation, we can add this layer later. 
+
 ## 0. Reading guide and central distinction
 
 This document reconstructs the initial RankGPT-inspired design from the supplied ML design and our subsequent discussion. It describes the proposed teacher, data preparation, training, pseudo-label generation, student distillation, calibration, auction integration and evaluation. Where the original document leaves implementation details open, recommended choices and corrections are explicitly identified.

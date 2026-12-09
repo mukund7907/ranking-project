@@ -3,18 +3,11 @@
     "raw_dir": "/content/drive/MyDrive/llm_expts/datasets/amazon_esci",
     "output_dir": "/content/drive/MyDrive/llm_expts/datasets/amazon_esci_processed"
   },
+
   "input": {
-    "default_source": "raw",
-    "raw_dataset_id": "amazon-science/esci-data",
-    "hf_dataset_id": "tasksource/esci",
-    "raw_subdirectory": "shopping_queries_dataset",
-    "examples_file": "shopping_queries_dataset_examples.parquet",
-    "products_file": "shopping_queries_dataset_products.parquet"
+    "dataset_id": "tasksource/esci"
   },
-  "release": {
-    "name": "large",
-    "flag_column": "large_version"
-  },
+
   "splits": {
     "seed": 42,
     "locales": {
@@ -24,14 +17,15 @@
       },
       "es": {
         "train_queries": 500,
-        "remainder": "pseudo_train"
+        "remainder": "validation"
       },
       "jp": {
         "train_queries": 500,
-        "remainder": "pseudo_train"
+        "remainder": "validation"
       }
     }
   },
+
   "labels": {
     "codes": {
       "Exact": "E",
@@ -46,22 +40,9 @@
       "I": 0.0
     }
   },
-  "products": {
-    "fields": {
-      "product_title": "Title",
-      "product_brand": "Brand",
-      "product_color": "Color",
-      "product_bullet_point": "Bullet points",
-      "product_description": "Description"
-    }
-  },
-  "io": {
-    "read_batch_size": 8192,
-    "write_batch_size": 512,
-    "product_text_cache_size": 8192,
-    "compression": "zstd"
-  },
+
   "logging": {
+    "active": true,
     "level": "INFO",
     "progress_interval_seconds": 10
   }
