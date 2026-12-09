@@ -31,7 +31,7 @@ from datasets import (
 
 from ..logger import Logger
 
-DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "configs" / "global_config.json"
+DEFAULT_CONFIG = Path(__file__).resolve().parents[0] / "configs" / "global_config.json"
 QUERY_COLUMNS = ("product_locale", "query_id", "query")
 PRODUCT_FIELDS = {
     "product_title": "Title",
