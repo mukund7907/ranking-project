@@ -7,8 +7,11 @@ answer boundary. Both retain the IDs needed to join predictions back to slates.
 
 import json
 import re
+from bisect import bisect_right
 from collections.abc import Collection, Mapping
+from itertools import accumulate, chain
 from pathlib import Path
+from random import Random
 from tempfile import TemporaryDirectory
 from time import monotonic
 from typing import TYPE_CHECKING
@@ -38,6 +41,28 @@ S means Substitute. The product can serve the same purpose but differs in an imp
 C means Complement. The product is useful alongside the requested item, such as an accessory.
 I means Irrelevant. The product does not meet the need and is not useful alongside the item.
 Return only E, S, C or I."""
+
+
+def _render_chats(
+    tokenizer: "PreTrainedTokenizerBase",
+    pairs: list[tuple[str, str]],
+) -> list[str]:
+    """Render query and product-text pairs as open assistant prompts."""
+
+    conversations = [
+        [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": f"Query: {query}\n\nProduct:\n{product}"},
+        ]
+        for query, product in pairs
+    ]
+
+    return tokenizer.apply_chat_template(
+        conversations,
+        tokenize=False,
+        add_generation_prompt=True,
+        enable_thinking=False,
+    )
 
 
 class _PointwiseTokenizer:
@@ -93,20 +118,7 @@ class _PointwiseTokenizer:
         to the label. Rendered strings preserve the original query language.
         """
 
-        conversations = [
-            [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": f"Query: {query}\n\nProduct:\n{product}"},
-            ]
-            for query, product in pairs
-        ]
-
-        return self.tokenizer.apply_chat_template(
-            conversations,
-            tokenize=False,
-            add_generation_prompt=True,
-            enable_thinking=False,
-        )
+        return _render_chats(self.tokenizer, pairs)
 
     def encode(self, texts: list[str]) -> list[list[int]]:
         """Return unpadded token ID lists for the supplied strings."""
@@ -187,7 +199,6 @@ def _tokenize_batch(
     encoder: _PointwiseTokenizer,
     split_name: str,
     supervised: bool,
-    previews: dict[bool, dict],
 ) -> dict[str, list]:
     """Expand one batch of slates, keeping the original candidate order.
 
@@ -197,14 +208,12 @@ def _tokenize_batch(
         Hugging Face column lists with ``locale``, ``query_id``, ``query`` and
         ``products`` from the slate processor.
     encoder : _PointwiseTokenizer
-        Renderer and encoder shared across every split of this run.
+        Renderer and encoder configured for this run's tokenizer and budget.
     split_name : str
-        Output split name, included in previews and error messages.
+        Output split name, included in error messages.
     supervised : bool
         Append a gold token and make a causal loss mask when true. The other
         mode emits a prompt ending at the prediction position.
-    previews : dict
-        Populated with the first rendered example from each mode encountered.
 
     Returns
     -------
@@ -256,7 +265,7 @@ def _tokenize_batch(
                 f"query {query_id!r}, product {product['product_id']!r}."
             )
 
-        prompt, prompt_ids = encoder.fit(query, product["product_text"], prompt, prompt_ids)
+        _, prompt_ids = encoder.fit(query, product["product_text"], prompt, prompt_ids)
         prompt_length = len(prompt_ids)
 
         if supervised:
@@ -276,17 +285,113 @@ def _tokenize_batch(
         output["attention_mask"].append([1] * len(input_ids))
         output["prompt_length"].append(prompt_length)
 
-        if supervised not in previews:
-            previews[supervised] = {
+    return output
+
+
+def _build_previews(
+    source: DatasetDict,
+    tokenizer: "PreTrainedTokenizerBase",
+    supervised_names: Collection[str],
+) -> list[dict]:
+    """Render up to two sampled query-product chats as plain text.
+
+    Sample source queries across the available splits with a fixed seed. Skip
+    duplicate query IDs within a locale and slates with no candidates, using
+    source order to find replacements when necessary. Each preview shows the
+    first product for the sampled query, with its full product text.
+
+    Return the query and product IDs, rendered inference prompt, and the chat
+    with the gold answer appended for supervised examples. Rendering here
+    consists only of applying the chat template to the source text.
+    """
+
+    splits = [(name, split.with_format(None)) for name, split in source.items() if len(split)]
+    if not splits:
+        return []
+
+    # Treat the splits as one row range to sample without copying slate data.
+    split_ends = list(accumulate(len(split) for _, split in splits))
+    positions = range(split_ends[-1])
+    sample = Random(42).sample(positions, min(2, len(positions)))
+
+    previews = []
+    seen_queries = set()
+
+    for position in chain(sample, positions):
+        split_index = bisect_right(split_ends, position)
+        split_name, split = splits[split_index]
+        start = split_ends[split_index - 1] if split_index else 0
+        slate = split[position - start]
+        query_key = (slate["locale"], slate["query_id"])
+
+        if not slate["products"] or query_key in seen_queries:
+            continue
+
+        product = slate["products"][0]
+        prompt = _render_chats(tokenizer, [(slate["query"], product["product_text"])])[0]
+        gold = product.get("esci_label")
+        chat = prompt + gold if split_name in supervised_names and gold in ESCI_CODES else prompt
+
+        previews.append(
+            {
                 "split": split_name,
-                "query_id": query_id,
+                "query_id": slate["query_id"],
                 "product_id": product["product_id"],
                 "prompt": prompt,
-                "chat": prompt + gold if supervised else prompt,
+                "chat": chat,
                 "esci_label": gold,
             }
+        )
+        seen_queries.add(query_key)
 
-    return output
+        if len(previews) == 2:
+            break
+
+    return previews
+
+
+def preview_chat_templates(
+    path: str | Path,
+    tokenizer: "PreTrainedTokenizerBase",
+    *,
+    split: str | None = None,
+) -> list[str]:
+    """Render two example prompts for inspection before tokenization.
+
+    Sample up to two distinct queries and use the first product from each.
+    Apply the same chat template settings as the converter to the full product
+    text, stopping where the assistant would answer.
+
+    Parameters
+    ----------
+    path : str or pathlib.Path
+        Directory containing the saved, preprocessed ESCI DatasetDict.
+    tokenizer : PreTrainedTokenizerBase
+        Chat tokenizer for the model you plan to use for conversion.
+    split : str or None, optional
+        Split to sample, such as ``"us_train"``. Omit it to sample across all splits.
+
+    Returns
+    -------
+    list[str]
+        Up to two ready-to-print chat prompts from a repeatable sample.
+
+    Raises
+    ------
+    ValueError
+        If the saved dataset has the wrong type or the requested split is missing.
+    """
+
+    source = load_from_disk(Path(path).expanduser())
+    if not isinstance(source, DatasetDict):
+        raise ValueError("Expected a saved DatasetDict of ESCI query slates.")
+
+    if split is not None:
+        if split not in source:
+            raise ValueError(f"Unknown source split {split!r}.")
+        source = DatasetDict({split: source[split]})
+
+    return [preview["prompt"] for preview in _build_previews(source, tokenizer, ())]
 
 
 def _pair_features(slate_features: Features, supervised: bool) -> Features:
@@ -323,6 +428,7 @@ def convert_to_chat_template(
     output_dir: str | Path | None = None,
     max_length: int = 384,
     batch_size: int = 32,
+    num_proc: int = 1,
     supervised_splits: Collection[str] | None = None,
     logging_config: Mapping | None = None,
 ) -> tuple[DatasetDict, list[dict]]:
@@ -330,14 +436,18 @@ def convert_to_chat_template(
 
     1. Open the saved slate DatasetDict and verify that each ESCI answer is
        a distinct single token at this tokenizer's assistant answer boundary.
-    2. Expand each slate into one row per candidate. Render the same chat
-       prompt across all splits, shortening product text to fit the token
+    2. Sample up to two distinct queries and render one full chat per query
+       for inspection.
+    3. Expand each slate into one row per candidate. When requested, map
+       portions of each split across CPU workers. Render the same prompt
+       format across all splits, shortening product text to fit the token
        budget while keeping the query and assistant boundary intact.
-    3. For supervised splits, append the gold answer token and set every
+    4. For supervised splits, append the gold answer token and set every
        prompt position in ``labels`` to -100. Other splits end at the assistant
        answer boundary and omit the loss-label column.
-    4. Save the datasets and a ``tokenization.json`` file with the class token
-       IDs and run settings, then reload the saved datasets for the caller.
+    5. Save the datasets, the class token IDs and settings in
+       ``tokenization.json``, and the rendered samples in ``chat_previews.txt``.
+       Reload the saved datasets for the caller.
 
     Parameters
     ----------
@@ -353,7 +463,12 @@ def convert_to_chat_template(
         Maximum total tokens per example, including the label when present.
         Defaults to 384. All splits reserve the final position for the answer.
     batch_size : int, optional
-        Number of source slates per map batch. Each slate can emit many pairs.
+        Number of source slates per worker batch. Each slate can emit many pairs.
+    num_proc : int, optional
+        Maximum number of CPU processes for mapping one split at a time.
+        The default of 1 runs in the main process. For example, 2 maps larger
+        splits across two workers and joins their results in input order.
+        Each worker processes its own batch, so higher values can use more RAM.
     supervised_splits : collection of str, optional
         Exact names of splits that should carry an answer token and loss
         labels. Defaults to train and validation, including the market-prefixed
@@ -367,8 +482,9 @@ def convert_to_chat_template(
     Returns
     -------
     tuple[DatasetDict, list[dict]]
-        Reloaded tokenized splits and up to two text previews, one per mode.
-        Each row keeps ``locale``, ``query_id``, ``product_id``, candidate
+        Reloaded tokenized splits and up to two rendered chats from distinct
+        source queries. Previews contain full product text. Each dataset row
+        keeps ``locale``, ``query_id``, ``product_id``, candidate
         position and any available gold metadata. The model inputs are
         ``input_ids`` and ``attention_mask``. To score a supervised example,
         slice both to ``row["prompt_length"]`` to exclude its answer token.
@@ -378,11 +494,14 @@ def convert_to_chat_template(
     FileExistsError
         If the destination already exists.
     ValueError
-        If the dataset, tokenizer, split selection or token budget is invalid.
+        If the dataset, tokenizer, split selection, token budget or worker count is invalid.
     """
 
     if max_length < 2 or batch_size < 1:
         raise ValueError("max_length must be at least 2 and batch_size must be positive.")
+
+    if type(num_proc) is not int or num_proc < 1:
+        raise ValueError("num_proc must be a positive integer.")
 
     source_path = Path(path).expanduser().resolve()
     model_name = tokenizer.name_or_path or type(tokenizer).__name__
@@ -421,7 +540,7 @@ def convert_to_chat_template(
     logger.info("Preparing %s with a %s-token budget", model_name, f"{max_length:,}")
     encoder = _PointwiseTokenizer(tokenizer, max_length)
     logger.info("Verified ESCI answer token IDs %s", encoder.class_token_ids)
-    previews = {}
+    previews = _build_previews(source, tokenizer, supervised_names)
 
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".esci-tokens-", dir=destination.parent) as temporary_dir:
@@ -429,19 +548,28 @@ def convert_to_chat_template(
         processed = DatasetDict()
 
         for name, split in source.items():
+            split = split.with_format(None)
             supervised = name in supervised_names
             features = _pair_features(split.features, supervised)
+            workers = min(num_proc, len(split))
 
             mode = "supervised" if supervised else "prompt-only"
-            logger.info("Tokenizing %s in %s mode (slates=%s)", name, mode, f"{len(split):,}")
+            logger.info(
+                "Tokenizing %s in %s mode (slates=%s, workers=%d)",
+                name,
+                mode,
+                f"{len(split):,}",
+                workers,
+            )
             started = monotonic()
 
-            if len(split):
+            if workers:
                 fingerprint = uuid4().hex
-                processed[name] = split.with_format(None).map(
+                processed[name] = split.map(
                     _tokenize_batch,
                     batched=True,
                     batch_size=batch_size,
+                    num_proc=workers if workers > 1 else None,
                     remove_columns=split.column_names,
                     features=features,
                     cache_file_name=str(work_dir / f"{fingerprint}.arrow"),
@@ -450,7 +578,6 @@ def convert_to_chat_template(
                         "encoder": encoder,
                         "split_name": name,
                         "supervised": supervised,
-                        "previews": previews,
                     },
                     desc=f"Tokenizing {name}",
                 )
@@ -479,6 +606,7 @@ def convert_to_chat_template(
         settings = {
             "tokenizer": model_name,
             "max_length": max_length,
+            "num_proc": num_proc,
             "supervised_splits": sorted(supervised_names),
             "system_prompt": SYSTEM_PROMPT,
             "enable_thinking": False,
@@ -489,11 +617,20 @@ def convert_to_chat_template(
             encoding="utf-8",
         )
 
-        # Publish only after both the dataset and its settings have been saved.
+        # A plain text file shows the actual chat formatting in an editor.
+        preview_text = "\n\n".join(
+            f"Example {index} ({preview['split']}, query {preview['query_id']}, "
+            f"product {preview['product_id']})\n\n{preview['chat']}"
+            for index, preview in enumerate(previews, start=1)
+        )
+        (staged_output / "chat_previews.txt").write_text(preview_text, encoding="utf-8")
+
+        # Publish the dataset and its accompanying files together.
         del processed
         staged_output.rename(destination)
 
     saved = load_from_disk(destination)
     logger.info("Saved tokenized dataset to %s", destination)
+    logger.info("Saved %d chat previews to %s", len(previews), destination / "chat_previews.txt")
 
-    return saved, list(previews.values())
+    return saved, previews

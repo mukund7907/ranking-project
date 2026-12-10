@@ -44,7 +44,8 @@ The completed Colab preprocessing run recorded these query counts.
   metadata.
 - Save each tokenizer's output in its own directory. The saved
   `tokenization.json` records the four class token IDs and run settings.
-  The converter also returns one rendered text preview per mode present.
+  The converter also returns up to two rendered chats from sampled queries
+  and saves their full text in `chat_previews.txt`.
   [Pointwise converter](src/data/chat_and_tokenize.py)
 
 ### Run from the notebook
@@ -61,9 +62,23 @@ from src.data.data_processor import load_config
 
 config = load_config()
 tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B")
-tokenized, previews = convert_to_chat_template(config["paths"]["output_dir"], tokenizer)
-print(previews[0]["chat"])
+tokenized, previews = convert_to_chat_template(
+    config["paths"]["output_dir"],
+    tokenizer,
+    num_proc=2,
+)
+for preview in previews:
+    print(preview["chat"], end="\n\n")
 ```
+
+To inspect the format before a full run, import `preview_chat_templates` from
+the same module and call it with the processed dataset path and tokenizer. It
+returns the rendered prompts as strings for display in the notebook.
+
+On a Colab CPU, compare `num_proc=2` against the default of 1 on a representative
+subset. Fast tokenizers can already use threads in the notebook process, and
+each worker adds its own slate batches and memory use. Compare the elapsed times
+in the split logs before choosing a worker count for the full run.
 
 By default, train and validation splits contain loss labels and test splits
 contain prompts ready for scoring. For generation-based validation, pass only
